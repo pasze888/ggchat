@@ -1,8 +1,14 @@
 package com.ggchat.android.core.backend.mcloud
 
 import com.ggchat.android.core.backend.StreamChunk
+import com.ggchat.android.core.backend.openai.StreamPatchBuilder
+import com.ggchat.android.core.model.ToolSearchFragment
+import com.ggchat.android.core.protocol.ChatStreamReducer
+import com.ggchat.android.core.protocol.SseEvent
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -154,6 +160,129 @@ class MCloudStreamReducerTest {
             citations.map { it.getValue("url").jsonPrimitive.content },
         )
         assertEquals("第一个结果", citations[0].getValue("title").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `reasoning content streams deltas and final suffix`() {
+        val reducer = MCloudStreamReducer()
+
+        assertEquals(
+            listOf(StreamChunk.Reasoning("先")),
+            reducer.accept(assistant("update", reasoningBlock(delta = "先"))),
+        )
+        assertEquals(
+            listOf(StreamChunk.Reasoning("分析")),
+            reducer.accept(assistant("update", reasoningBlock(delta = "分析"))),
+        )
+        assertEquals(
+            listOf(StreamChunk.Reasoning("。")),
+            reducer.accept(assistant("final", reasoningBlock(full = "先分析。"))),
+        )
+        assertTrue(reducer.accept(assistant("final", reasoningBlock(full = "先分析。"))).isEmpty())
+        assertEquals(
+            listOf(StreamChunk.Content("答案")),
+            reducer.accept(assistant("update", contentBlock(delta = "答案"))),
+        )
+    }
+
+    @Test
+    fun `search start and final drive the existing tool process ui`() {
+        val stream = MCloudStreamReducer()
+        val builder = StreamPatchBuilder(false, 0)
+        val reducer = ChatStreamReducer()
+        reducer.consume(SseEvent(null, builder.start().toString()))
+
+        val startedEvents = stream.accept(searchToolFrame("start"))
+        val started = startedEvents.filterIsInstance<StreamChunk.ToolEvent>().single()
+        applyToolEvent(started, builder, reducer)
+        val running = reducer.message()!!.fragments.filterIsInstance<ToolSearchFragment>().single()
+        assertEquals("WIP", running.status)
+        assertTrue(running.results.isEmpty())
+
+        val finalEvents = stream.accept(
+            searchToolFrame(
+                "final",
+                buildJsonArray {
+                    addJsonObject {
+                        put("title", "搜索结果")
+                        put("url", "https://example.com/result")
+                        put("siteName", "Example")
+                        put("icon", "https://example.com/favicon.ico")
+                    }
+                },
+            ),
+        )
+        val completed = finalEvents.filterIsInstance<StreamChunk.ToolEvent>().single()
+        applyToolEvent(completed, builder, reducer)
+        val finished = reducer.message()!!.fragments.filterIsInstance<ToolSearchFragment>().single()
+        assertEquals("FINISHED", finished.status)
+        assertEquals(listOf("https://example.com/result"), finished.results.map { it.url })
+        assertEquals("搜索结果", finished.results.single().title)
+        assertEquals("Example", finished.results.single().siteName)
+        assertTrue(finalEvents.any { it is StreamChunk.Annotations })
+    }
+
+    @Test
+    fun `search final without a start still creates a completed tool`() {
+        val stream = MCloudStreamReducer()
+        val builder = StreamPatchBuilder(false, 0)
+        val reducer = ChatStreamReducer()
+        reducer.consume(SseEvent(null, builder.start().toString()))
+
+        val events = stream.accept(searchToolFrame("final"))
+        val toolEvents = events.filterIsInstance<StreamChunk.ToolEvent>()
+        assertEquals(listOf("call_started", "call_completed"), toolEvents.map { eventType(it.json) })
+        toolEvents.forEach { applyToolEvent(it, builder, reducer) }
+
+        val fragment = reducer.message()!!.fragments.filterIsInstance<ToolSearchFragment>().single()
+        assertEquals("FINISHED", fragment.status)
+    }
+
+    private fun reasoningBlock(delta: String? = null, full: String? = null) = buildJsonArray {
+        addJsonObject {
+            put("blockType", "reasoning_content")
+            delta?.let { putJsonObject("deltaContent") { put("content", it) } }
+            full?.let { put("fullContent", it) }
+        }
+    }
+
+    private fun searchToolFrame(phase: String, results: JsonArray? = null): String = buildJsonObject {
+        put("type", "res")
+        put("event", "agent")
+        putJsonObject("payload") {
+            put("stream", "tool")
+            put("phase", phase)
+            putJsonArray("blocks") {
+                addJsonObject {
+                    put("blockId", "search-1")
+                    put("blockType", "tool")
+                    put("toolCode", "web_search")
+                    put("title", if (phase == "start") "网页搜索中…" else "网页搜索")
+                    putJsonObject("reference") {
+                        putJsonObject("productList") {
+                            results?.let { put("networkSearchInfoList", it) }
+                        }
+                    }
+                }
+            }
+        }
+    }.toString()
+
+    private fun eventType(json: String): String =
+        (StreamPatchBuilder.parseEvent(json)!!.getValue("type") as JsonPrimitive).contentOrNull.orEmpty()
+
+    private fun applyToolEvent(
+        event: StreamChunk.ToolEvent,
+        builder: StreamPatchBuilder,
+        reducer: ChatStreamReducer,
+    ) {
+        val parsed = StreamPatchBuilder.parseEvent(event.json)!!
+        val patches = when (eventType(event.json)) {
+            "call_started" -> builder.toolStarted(parsed)
+            "call_completed" -> builder.toolCompleted(parsed)
+            else -> emptyList()
+        }
+        patches.forEach { reducer.consume(SseEvent(null, it.toString())) }
     }
 
     private fun started(): String = buildJsonObject {

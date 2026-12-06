@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
@@ -19,7 +20,10 @@ import kotlinx.serialization.json.putJsonObject
 internal class MCloudStreamReducer {
     private val json = Json
     private val emittedContent = StringBuilder()
+    private val emittedReasoning = StringBuilder()
     private val searchCitations = linkedMapOf<String, String?>()
+    private val startedSearchTools = mutableSetOf<String>()
+    private val completedSearchTools = mutableSetOf<String>()
 
     var roundId: String? = null
         private set
@@ -66,77 +70,152 @@ internal class MCloudStreamReducer {
                 finished = true
                 return listOf(StreamChunk.Done())
             }
-            "tool" -> return searchAnnotations(payload)
+            "tool" -> return toolChunks(payload)
             "assistant" -> Unit
             else -> return emptyList()
         }
 
         return when (payload.string("phase")) {
-            "update" -> contentBlocks(payload).mapNotNull { block ->
-                val delta = (block["deltaContent"] as? JsonObject)?.string("content")
-                    ?.takeIf { it.isNotEmpty() }
-                    ?: return@mapNotNull null
-                emittedContent.append(delta)
-                StreamChunk.Content(delta)
-            }
-            "final" -> {
-                val fullContent = contentBlocks(payload)
-                    .mapNotNull { it.string("fullContent") }
-                    .joinToString(separator = "")
-                if (fullContent.isEmpty()) return emptyList()
-
-                // fullContent 是全文而不是增量。只补已经发出的正文后面的后缀；
-                // 若服务端全文与已发增量不一致，不重发全文，避免重复正文。
-                val sent = emittedContent.toString()
-                val suffix = if (fullContent.startsWith(sent)) {
-                    fullContent.substring(sent.length)
-                } else {
-                    ""
-                }
-                if (suffix.isEmpty()) return emptyList()
-                emittedContent.append(suffix)
-                listOf(StreamChunk.Content(suffix))
-            }
+            "update" -> assistantUpdate(payload)
+            "final" -> assistantFinal(payload)
             else -> emptyList()
         }
     }
 
-    /** MCloud 的搜索结果没有正文 span；保留 URL/标题，让现有来源列表和引用角标负责打开链接。 */
-    private fun searchAnnotations(payload: JsonObject): List<StreamChunk> {
-        if (payload.string("phase") != "final") return emptyList()
-        var changed = false
-        val blocks = (payload["blocks"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
-        for (block in blocks) {
-            if (block.string("blockType") != "tool" || block.string("toolCode") != "web_search") continue
-            val reference = block["reference"] as? JsonObject ?: continue
-            val products = reference["productList"] as? JsonObject ?: continue
-            val results = products["networkSearchInfoList"] as? JsonArray ?: continue
-            for (element in results) {
-                val result = element as? JsonObject ?: continue
-                val url = result.string("url")?.takeIf { it.isNotBlank() } ?: continue
-                val title = result.string("title")?.takeIf { it.isNotBlank() }
-                if (searchCitations[url] != title || url !in searchCitations) changed = true
-                searchCitations[url] = title
-            }
-        }
-        if (!changed) return emptyList()
-        val annotations = buildJsonArray {
-            searchCitations.forEach { (url, title) ->
-                addJsonObject {
-                    putJsonObject("url_citation") {
-                        put("url", url)
-                        title?.let { put("title", it) }
-                    }
+    private fun assistantUpdate(payload: JsonObject): List<StreamChunk> {
+        val out = mutableListOf<StreamChunk>()
+        blocks(payload).forEach { block ->
+            val type = block.string("blockType")
+            val deltaBox = block["deltaContent"] as? JsonObject
+            val delta = when (type) {
+                "reasoning_content", "deep_thinking" ->
+                    deltaBox?.string("content") ?: deltaBox?.string("reasoning_content")
+                "content" -> deltaBox?.string("content")
+                else -> null
+            }?.takeIf { it.isNotEmpty() } ?: return@forEach
+            when (type) {
+                "reasoning_content", "deep_thinking" -> {
+                    emittedReasoning.append(delta)
+                    out += StreamChunk.Reasoning(delta)
+                }
+                "content" -> {
+                    emittedContent.append(delta)
+                    out += StreamChunk.Content(delta)
                 }
             }
         }
-        return listOf(StreamChunk.Annotations(annotations.toString()))
+        return out
     }
 
-    private fun contentBlocks(payload: JsonObject): List<JsonObject> =
-        (payload["blocks"] as? JsonArray).orEmpty().mapNotNull { element ->
-            (element as? JsonObject)?.takeIf { it.string("blockType") == "content" }
+    private fun assistantFinal(payload: JsonObject): List<StreamChunk> {
+        val out = mutableListOf<StreamChunk>()
+        val reasoning = blocks(payload)
+            .filter {
+                val type = it.string("blockType")
+                type == "reasoning_content" || type == "deep_thinking"
+            }
+            .mapNotNull(::fullText)
+            .joinToString("")
+        val content = blocks(payload)
+            .filter { it.string("blockType") == "content" }
+            .mapNotNull(::fullText)
+            .joinToString("")
+        finalSuffix(reasoning, emittedReasoning).takeIf { it.isNotEmpty() }?.let {
+            out += StreamChunk.Reasoning(it)
         }
+        finalSuffix(content, emittedContent).takeIf { it.isNotEmpty() }?.let {
+            out += StreamChunk.Content(it)
+        }
+        return out
+    }
+
+    /** fullContent 是全文，只补未发后缀；服务端改写前缀时不重复追加全文。 */
+    private fun finalSuffix(full: String, emitted: StringBuilder): String {
+        if (full.isEmpty()) return ""
+        val sent = emitted.toString()
+        val suffix = if (full.startsWith(sent)) full.substring(sent.length) else ""
+        if (suffix.isNotEmpty()) emitted.append(suffix)
+        return suffix
+    }
+
+    private fun fullText(block: JsonObject): String? =
+        block.string("fullContent") ?: block.string("content") ?:
+            (block["deltaContent"] as? JsonObject)?.string("content")
+
+    /** 搜索开始、完成与引用共用同一批工具帧；final 缺少 start 时先补开始事件。 */
+    private fun toolChunks(payload: JsonObject): List<StreamChunk> {
+        val out = mutableListOf<StreamChunk>()
+        val final = payload.string("phase") == "final"
+        var citationsChanged = false
+        blocks(payload).forEach { block ->
+            if (block.string("blockType") != "tool" || block.string("toolCode") != "web_search") return@forEach
+            val id = block.string("blockId")?.takeIf { it.isNotBlank() } ?: "web_search"
+            if (startedSearchTools.add(id)) out += StreamChunk.ToolEvent(searchStartedJson())
+            if (!final || !completedSearchTools.add(id)) return@forEach
+
+            val sources = normalizedSearchResults(block)
+            out += StreamChunk.ToolEvent(searchCompletedJson(sources))
+            sources.forEach { source ->
+                val url = source.string("url") ?: return@forEach
+                val title = source.string("title")?.takeIf { it.isNotBlank() }
+                if (searchCitations[url] != title || url !in searchCitations) citationsChanged = true
+                searchCitations[url] = title
+            }
+        }
+        if (citationsChanged) out += StreamChunk.Annotations(searchAnnotationsJson())
+        return out
+    }
+
+    private fun normalizedSearchResults(block: JsonObject): List<JsonObject> {
+        val reference = block["reference"] as? JsonObject ?: return emptyList()
+        val products = reference["productList"] as? JsonObject ?: return emptyList()
+        val results = products["networkSearchInfoList"] as? JsonArray ?: return emptyList()
+        return results.mapNotNull { element ->
+            val result = element as? JsonObject ?: return@mapNotNull null
+            val url = result.string("url")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            buildJsonObject {
+                put("url", url)
+                result.string("title")?.takeIf { it.isNotBlank() }?.let { put("title", it) }
+                result.string("siteName")?.let { put("site_name", it) }
+                result.string("icon")?.let { put("site_icon", it) }
+            }
+        }
+    }
+
+    private fun searchStartedJson(): String = buildJsonObject {
+        put("type", "call_started")
+        putJsonObject("call") {
+            putJsonObject("action") {
+                put("type", "search")
+                put("kind", "search")
+                // MCloud 不提供实际查询词，不能编造。
+                put("queries", JsonArray(emptyList()))
+            }
+        }
+    }.toString()
+
+    private fun searchCompletedJson(sources: List<JsonObject>): String = buildJsonObject {
+        put("type", "call_completed")
+        putJsonObject("call") {
+            put("status", "finished")
+            put("sources", JsonArray(sources))
+        }
+    }.toString()
+
+    /** 来源角标与来源列表共用 URL；MCloud 不提供正文 span，因此不写 start/end index。 */
+    private fun searchAnnotationsJson(): String = buildJsonArray {
+        searchCitations.forEach { (url, title) ->
+            addJsonObject {
+                putJsonObject("url_citation") {
+                    put("url", url)
+                    title?.let { put("title", it) }
+                }
+            }
+        }
+    }.toString()
+
+    private fun blocks(payload: JsonObject): List<JsonObject> =
+        (payload["blocks"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
 
     private fun serviceError(root: JsonObject): String? {
         val payload = root["payload"] as? JsonObject

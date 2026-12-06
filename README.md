@@ -101,7 +101,7 @@ DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
 3. 填写自己的 Mobile Token 和 Device ID；Device ID 会自动生成，模型默认为 `moma_kimi_k3_1_pro`；
 4. 保存并启用后，新建对话即可使用。
 
-支持流式正文、服务端会话续聊、停止生成、深度思考和智能搜索。当前不支持 MCloud 附件、MCP 和继续生成。
+支持流式正文与思维链、服务端会话续聊、停止生成，以及智能搜索的进行中状态、来源卡片和引用链接。当前不支持 MCloud 附件、MCP 和继续生成。
 Mobile Token 使用 Android Keystore 加密保存，**不包含在 `.ggbak` 备份中**，还原备份后需要重新填写。
 
 > MCloud 快速对话使用非公开 WebSocket 接口，服务方调整协议后可能需要更新客户端。
