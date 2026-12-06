@@ -74,13 +74,34 @@
         return { w: w, h: h, scale: scale };
       };
       /**
-       * M499：mermaid 本体在官方 bundle 里是 webpack 模块，**没有挂到 window**（`window.mermaid` 是 undefined），
-       * 所以没法从外部 initialize 改字号/间距 —— 比例只能靠 fitMermaid() 的缩放框来控制（见 MermaidView.kt）。
-       * 这里只留 fit 能力。
+       * M499：mermaid 本体没有挂到 window，不能直接 initialize。
+       * 饼图通过每次渲染前的 init directive 设置固定高对比度色板，避免 dark 默认色板出现近黑扇区。
+       * 其他图型不使用这些 pie 专属变量，行为保持不变。
        */
       // 官方 bundle：vendors.js 里是 mermaid 本体，viewer.js 负责 render 与桥
       load('vendors.js');
       load('viewer.js');
+
+      window.addEventListener('load', function () {
+        if (typeof window.runMermaid !== 'function') return;
+        var originalRun = window.runMermaid;
+        var themeVariables = {
+          pie1: '#1976D2', pie2: '#E65100', pie3: '#2E7D32', pie4: '#C62828',
+          pie5: '#6A1B9A', pie6: '#00796B', pie7: '#9E6D00', pie8: '#AD1457',
+          pie9: '#5D4037', pie10: '#455A64', pie11: '#827717', pie12: '#6D4C41',
+          pieTitleTextColor: dark ? '#F2F2F2' : '#202124',
+          pieLegendTextColor: dark ? '#F2F2F2' : '#202124',
+          // 固定色板均为深色系，扇区百分比统一使用白色；不依赖新版 contrast-color()。
+          pieSectionTextColor: '#FFFFFF',
+          pieOpacity: '1',
+          pieStrokeColor: dark ? '#2A2A2A' : '#FFFFFF',
+          pieOuterStrokeColor: dark ? '#B0B0B0' : '#666666'
+        };
+        var init = '%%{init: ' + JSON.stringify({ themeVariables: themeVariables }) + '}%%\n';
+        window.runMermaid = function (code) {
+          return originalRun(init + code);
+        };
+      });
     })();
   </script>
 </head>
