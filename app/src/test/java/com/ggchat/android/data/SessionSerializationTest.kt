@@ -3,6 +3,7 @@ package com.ggchat.android.data
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -24,6 +25,8 @@ class SessionSerializationTest {
             thinking = false,
             search = false,
             pinned = true,
+            mcloudSessionId = "server-session",
+            mcloudProviderId = "mcloud-1",
         ).apply {
             messages += StoredMessage(role = "user", text = "你好")
             messages += StoredMessage(role = "assistant", text = "你好呀", thinking = "先打招呼", elapsed = 1.2)
@@ -33,6 +36,8 @@ class SessionSerializationTest {
         val decoded = json.decodeFromString(StoredSession.serializer(), encoded)
 
         assertEquals(session, decoded)
+        assertEquals("server-session", decoded.mcloudSessionId)
+        assertEquals("mcloud-1", decoded.mcloudProviderId)
         assertEquals(2, decoded.messages.size)
         assertEquals(1.2, decoded.messages[1].elapsed!!, 0.0001)
     }
@@ -47,6 +52,8 @@ class SessionSerializationTest {
         assertTrue(decoded.thinking)
         assertTrue(decoded.search)
         assertTrue(!decoded.pinned)
+        assertNull(decoded.mcloudSessionId)
+        assertNull(decoded.mcloudProviderId)
     }
 
     @Test

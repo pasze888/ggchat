@@ -31,7 +31,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ggchat.android.data.ApiProvider
 import com.ggchat.android.data.ApiProviderStore
+import com.ggchat.android.data.ProviderProtocol
 import com.ggchat.android.data.ThinkingStyle
+import com.ggchat.android.core.backend.mcloud.MCloudChatBackend
 import com.ggchat.android.ui.components.DsTextField
 import com.ggchat.android.ui.theme.LocalDsColors
 import kotlinx.coroutines.Dispatchers
@@ -40,11 +42,9 @@ import kotlinx.coroutines.withContext
 import java.util.UUID
 
 /**
- * M473/M475：第三方 OpenAI 兼容接口。
+ * OpenAI 兼容接口与 MCloud WebSocket 快速对话。
  *
- * 交互：保留聊天页「快速 / 专家」两个模式，每个接口各绑一个模型；
- * 模型列表从 `GET {baseUrl}/models` 拉取，也可以手动输入。
- * M475：加预设、模型搜索、保存即启用、思考参数风格。
+ * 普通接口支持 /models 和双模型映射；MCloud 使用独立编辑器，避免调用不存在的 REST 模型接口。
  */
 @Composable
 fun ApiProvidersPage(onBack: () -> Unit, onToast: (String) -> Unit) {
@@ -65,8 +65,8 @@ fun ApiProvidersPage(onBack: () -> Unit, onToast: (String) -> Unit) {
     SettingsSubScaffold(title = "第三方接口", onBack = onBack) {
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "支持 OpenAI 兼容格式（自动读取 /models）。每个接口分别指定「快速模式」和「专家模式」用哪个模型，" +
-                "保存后自动启用。",
+            text = "支持 OpenAI 兼容格式与 MCloud 快速对话。普通接口可自动读取 /models；" +
+                "MCloud 使用 WebSocket，保存后自动启用。",
             fontSize = 12.sp,
             lineHeight = 18.sp,
             color = colors.textSecondary,
@@ -115,6 +115,19 @@ fun ApiProvidersPage(onBack: () -> Unit, onToast: (String) -> Unit) {
                     thinkingStyle = ThinkingStyle.NONE,
                 )
             }
+            SubRow("添加 MCloud 快速对话", "Mobile Token + Device ID，WebSocket 流式对话") {
+                editing = ApiProvider(
+                    id = UUID.randomUUID().toString(),
+                    name = "MCloud",
+                    baseUrl = MCloudChatBackend.DEFAULT_ENDPOINT,
+                    apiKey = "",
+                    models = listOf(MCloudChatBackend.DEFAULT_MODEL),
+                    fastModel = MCloudChatBackend.DEFAULT_MODEL,
+                    expertModel = MCloudChatBackend.DEFAULT_MODEL,
+                    protocol = ProviderProtocol.MCLOUD,
+                    deviceId = newMCloudDeviceId(),
+                )
+            }
         }
         Spacer(Modifier.height(24.dp))
     }
@@ -123,15 +136,19 @@ fun ApiProvidersPage(onBack: () -> Unit, onToast: (String) -> Unit) {
     if (target != null) {
         ProviderEditor(
             provider = target,
+            canDelete = providers.any { it.id == target.id },
             onDismiss = { editing = null },
             onSave = { updated ->
-                store.upsert(updated)
-                // M475：保存即启用
-                store.activeId = updated.id
-                providers = store.load()
-                activeId = updated.id
-                editing = null
-                onToast("已保存并启用")
+                runCatching { store.upsert(updated) }.onSuccess {
+                    // 保存成功后才启用；Keystore 失败不会留下无凭据的活跃配置。
+                    store.activeId = updated.id
+                    providers = store.load()
+                    activeId = updated.id
+                    editing = null
+                    onToast("已保存并启用")
+                }.onFailure {
+                    onToast("保存失败：${it.message ?: "无法安全保存凭据"}")
+                }
             },
             onDelete = {
                 store.delete(target.id)
@@ -155,11 +172,16 @@ private val PRESETS = listOf(
 @Composable
 private fun ProviderEditor(
     provider: ApiProvider,
+    canDelete: Boolean,
     onDismiss: () -> Unit,
     onSave: (ApiProvider) -> Unit,
     onDelete: () -> Unit,
     onToast: (String) -> Unit,
 ) {
+    if (provider.protocol == ProviderProtocol.MCLOUD) {
+        MCloudProviderEditor(provider, canDelete, onDismiss, onSave, onDelete, onToast)
+        return
+    }
     val colors = LocalDsColors.current
     var name by remember { mutableStateOf(provider.name) }
     var baseUrl by remember { mutableStateOf(provider.baseUrl) }
@@ -307,7 +329,7 @@ private fun ProviderEditor(
         },
         dismissButton = {
             Row {
-                if (provider.apiKey.isNotBlank() || provider.baseUrl.isNotBlank()) {
+                if (canDelete) {
                     TextButton(onClick = onDelete) { Text("删除") }
                 }
                 TextButton(onClick = onDismiss) { Text("取消") }
@@ -328,6 +350,96 @@ private fun ProviderEditor(
         )
     }
 }
+
+@Composable
+private fun MCloudProviderEditor(
+    provider: ApiProvider,
+    canDelete: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (ApiProvider) -> Unit,
+    onDelete: () -> Unit,
+    onToast: (String) -> Unit,
+) {
+    val colors = LocalDsColors.current
+    var name by remember { mutableStateOf(provider.name.ifBlank { "MCloud" }) }
+    var token by remember { mutableStateOf(provider.apiKey) }
+    var deviceId by remember { mutableStateOf(provider.deviceId.ifBlank { newMCloudDeviceId() }) }
+    var model by remember { mutableStateOf(provider.fastModel ?: MCloudChatBackend.DEFAULT_MODEL) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("MCloud 快速对话", fontSize = 17.sp) },
+        text = {
+            Column(Modifier.heightIn(max = 470.dp).verticalScroll(rememberScrollState())) {
+                Text(
+                    MCloudChatBackend.DEFAULT_ENDPOINT,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    color = colors.textSecondary,
+                )
+                Spacer(Modifier.height(10.dp))
+                DsTextField(value = name, onValueChange = { name = it }, placeholder = "名称")
+                Spacer(Modifier.height(8.dp))
+                DsTextField(
+                    value = token,
+                    onValueChange = { token = it },
+                    placeholder = "Mobile Token（可带 Basic 前缀）",
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Password),
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                )
+                Spacer(Modifier.height(8.dp))
+                DsTextField(value = deviceId, onValueChange = { deviceId = it }, placeholder = "Device ID")
+                TextButton(onClick = { deviceId = newMCloudDeviceId() }) { Text("重新生成 Device ID") }
+                DsTextField(value = model, onValueChange = { model = it }, placeholder = "模型代码")
+                Text(
+                    "Token 使用 Android Keystore 加密保存，不包含在备份中。支持纯文本、服务端续聊、" +
+                        "深度思考和智能搜索；暂不支持附件、MCP 与继续生成。",
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    color = colors.textSecondary,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val normalizedToken = token.trim().removePrefix("Basic ").trim()
+                val effectiveDeviceId = deviceId.trim().ifBlank { newMCloudDeviceId() }
+                val modelCode = model.trim()
+                when {
+                    normalizedToken.isEmpty() -> onToast("请填写 MCloud Mobile Token")
+                    modelCode.isEmpty() -> onToast("请填写模型代码")
+                    else -> onSave(
+                        provider.copy(
+                            name = name.trim().ifBlank { "MCloud" },
+                            baseUrl = MCloudChatBackend.DEFAULT_ENDPOINT,
+                            apiKey = normalizedToken,
+                            models = listOf(modelCode),
+                            fastModel = modelCode,
+                            expertModel = modelCode,
+                            reasoningModels = setOf(modelCode),
+                            visionModels = emptySet(),
+                            thinkingSupported = false,
+                            serverToolsSupported = false,
+                            thinkingStyle = ThinkingStyle.NONE,
+                            protocol = ProviderProtocol.MCLOUD,
+                            deviceId = effectiveDeviceId,
+                            lastFetchedAt = 0L,
+                        ),
+                    )
+                }
+            }) { Text("保存并启用") }
+        },
+        dismissButton = {
+            Row {
+                if (canDelete) TextButton(onClick = onDelete) { Text("删除") }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        },
+    )
+}
+
+private fun newMCloudDeviceId(): String = UUID.randomUUID().toString().replace("-", "").uppercase()
 
 @Composable
 private fun PickRow(label: String, value: String?, onClick: () -> Unit) {

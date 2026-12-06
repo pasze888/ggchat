@@ -398,6 +398,9 @@ fun ChatScreen(vm: ChatViewModel = viewModel()) {
     LaunchedEffect(state.sending) {
         if (state.sending) attachOpen = false
     }
+    LaunchedEffect(state.mcloudActive) {
+        if (state.mcloudActive) attachOpen = false
+    }
     // M317：手指窗口坐标 → shader touch（ idx10/11）+ 取消线判定（M318）
     var recordTouch by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
     // M317：录音已持续时长（倒计时用，官方  RecordingLabel 的 remaining 由
@@ -885,6 +888,7 @@ fun ChatScreen(vm: ChatViewModel = viewModel()) {
                 onRemoveAttachment = vm::removeAttachment,
                 onAreaBounds = { attachRowRect = it },
                 attachOpen = attachOpen,
+                supportsAttachments = !state.mcloudActive,
                 onToggleAttach = { attachOpen = !attachOpen },
                 // M431：图片现在真的能发给模型（deepseek-flash 视觉），只有图片也能发
                 onSend = vm::send,

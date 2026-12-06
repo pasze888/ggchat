@@ -135,6 +135,7 @@ fun ChatInputBar(
     cancelLineY: Float = 0f,
     editing: Boolean = false,
     onCancelEdit: () -> Unit = {},
+    supportsAttachments: Boolean = true,
     attachOpen: Boolean = false,
     onToggleAttach: () -> Unit = {},
     onPickCamera: () -> Unit = {},
@@ -534,31 +535,32 @@ fun ChatInputBar(
                     fallbackIconRes = R.drawable.ic_search_web,
                 )
                 Spacer(Modifier.weight(1f))
-                // M123：官方是**同一颗 ＋ 旋转 45°**（不是换图标）；点开面板转成 ×，再点回正
-                val plusAngle by animateFloatAsState(
-                    targetValue = if (attachOpen) 45f else 0f,
-                    animationSpec = tween(durationMillis = 200),
-                    label = "attachPlus",
-                )
-                Box(
-                    modifier = Modifier
-                        .size(DsSize.inputActionBox)
-                        .clip(CircleShape)
-                        .pointerInput(Unit) { detectTapGestures { onToggleAttach() } }
-                        .semantics { contentDescription = if (attachOpen) "关闭" else "上传文件" },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Image(
-                        painter = painterResource(R.drawable.ic_add_outline_26),
-                        contentDescription = null,
-                        modifier = Modifier
-                            .size(DsSize.inputActionIcon)
-                            .rotate(plusAngle),
-                        // M450：对勾加深（纯黑，官方就是深到接近黑）
-                    colorFilter = ColorFilter.tint(colors.textPrimary),
+                if (supportsAttachments) {
+                    // M123：官方是**同一颗 ＋ 旋转 45°**（不是换图标）；点开面板转成 ×，再点回正
+                    val plusAngle by animateFloatAsState(
+                        targetValue = if (attachOpen) 45f else 0f,
+                        animationSpec = tween(durationMillis = 200),
+                        label = "attachPlus",
                     )
+                    Box(
+                        modifier = Modifier
+                            .size(DsSize.inputActionBox)
+                            .clip(CircleShape)
+                            .pointerInput(Unit) { detectTapGestures { onToggleAttach() } }
+                            .semantics { contentDescription = if (attachOpen) "关闭" else "上传文件" },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            painter = painterResource(R.drawable.ic_add_outline_26),
+                            contentDescription = null,
+                            modifier = Modifier
+                                .size(DsSize.inputActionIcon)
+                                .rotate(plusAngle),
+                            colorFilter = ColorFilter.tint(colors.textPrimary),
+                        )
+                    }
+                    Spacer(Modifier.width(DsSize.inputActionGap))
                 }
-                Spacer(Modifier.width(DsSize.inputActionGap))
                 // M120：官方生成中保持「麦克风」可见，并在最右侧**追加** 30dp 蓝色圆钮 + 12dp 白方块（停止）
                 // 取证：（圆 83×83px、内白块 32×32px、色 #426EFE）
                 // M434：官方只要有附件（图片/文件）就出现发送按钮，不需要先打字

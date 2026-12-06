@@ -5,12 +5,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * M473：第三方 OpenAI 兼容接口（Provider）。
+ * 可选聊天通道：OpenAI 兼容 HTTP/SSE，或 MCloud 私有 WebSocket。
  *
- * 设计要点（借鉴 RikkaHub 的「模型列表由 /models 拉取、能力由用户配置」思路，代码自写）：
- * - 一个 Provider = 名称 + BaseURL + APIKey + 拉到的模型列表；
- * - **快速模式 / 专家模式各自绑定一个模型**，聊天页的两个胶囊语义不变；
- * - Key 明文存本机（用户已确认：只存自己本地，不加密）。
+ * - 快速模式 / 专家模式分别绑定模型；
+ * - 普通 Provider 保持原有 Key 存储行为；
+ * - MCloud token 由 [MCloudTokenStore] 加密保存，Provider JSON 只保存元数据。
  */
 /**
  * M475：思考参数风格。不同厂商写法不同，统一在这里选。
@@ -25,6 +24,8 @@ enum class ThinkingStyle(val label: String) {
     OPENAI("OpenAI 风格"),
     QWEN("通义风格"),
 }
+
+enum class ProviderProtocol { OPENAI, MCLOUD }
 
 data class ApiProvider(
     val id: String,
@@ -46,6 +47,8 @@ data class ApiProvider(
     val serverToolsSupported: Boolean = false,
     /** M475：思考参数风格（自动 = 不发参数，靠模型默认）。 */
     val thinkingStyle: ThinkingStyle = ThinkingStyle.NONE,
+    val protocol: ProviderProtocol = ProviderProtocol.OPENAI,
+    val deviceId: String = "",
     val lastFetchedAt: Long = 0L,
 ) {
     val fast: String? get() = fastModel?.takeIf { it.isNotBlank() } ?: models.firstOrNull()
@@ -57,7 +60,7 @@ data class ApiProvider(
 class ApiProviderStore(context: Context) {
 
     private val p = context.getSharedPreferences("api_providers", Context.MODE_PRIVATE)
-
+    private val mcloudTokens = MCloudTokenStore(context)
     fun load(): List<ApiProvider> = runCatching {
         val raw = p.getString(KEY, null) ?: return emptyList()
         val arr = JSONArray(raw)
@@ -65,6 +68,9 @@ class ApiProviderStore(context: Context) {
     }.getOrDefault(emptyList())
 
     fun save(list: List<ApiProvider>) {
+        mcloudTokens.sync(
+            list.filter { it.protocol == ProviderProtocol.MCLOUD }.associate { it.id to it.apiKey },
+        )
         val arr = JSONArray()
         list.forEach { arr.put(encode(it)) }
         p.edit().putString(KEY, arr.toString()).apply()
@@ -88,11 +94,22 @@ class ApiProviderStore(context: Context) {
 
     fun active(): ApiProvider? = activeId?.let { id -> load().firstOrNull { it.id == id } }
 
-    private fun encode(o: ApiProvider): JSONObject = JSONObject().apply {
+    private fun encode(o: ApiProvider): JSONObject = ApiProviderJson.encode(o)
+
+    private fun decode(o: JSONObject): ApiProvider = ApiProviderJson.decode(o, mcloudTokens::read)
+
+    private companion object {
+        const val KEY = "providers"
+        const val KEY_ACTIVE = "active_id"
+    }
+}
+
+internal object ApiProviderJson {
+    fun encode(o: ApiProvider): JSONObject = JSONObject().apply {
         put("id", o.id)
         put("name", o.name)
         put("baseUrl", o.baseUrl)
-        put("apiKey", o.apiKey)
+        put("apiKey", if (o.protocol == ProviderProtocol.MCLOUD) "" else o.apiKey)
         put("models", JSONArray(o.models))
         put("fastModel", o.fastModel ?: JSONObject.NULL)
         put("expertModel", o.expertModel ?: JSONObject.NULL)
@@ -101,31 +118,39 @@ class ApiProviderStore(context: Context) {
         put("thinkingSupported", o.thinkingSupported)
         put("serverToolsSupported", o.serverToolsSupported)
         put("thinkingStyle", o.thinkingStyle.name)
+        put("protocol", o.protocol.name)
+        put("deviceId", o.deviceId)
         put("lastFetchedAt", o.lastFetchedAt)
     }
 
-    private fun decode(o: JSONObject): ApiProvider = ApiProvider(
-        id = o.optString("id"),
-        name = o.optString("name"),
-        baseUrl = o.optString("baseUrl"),
-        apiKey = o.optString("apiKey"),
-        models = o.optJSONArray("models")?.let { a -> (0 until a.length()).mapNotNull { a.optString(it).takeIf(String::isNotBlank) } }
-            .orEmpty(),
-        fastModel = o.optString("fastModel").takeIf { it.isNotBlank() && it != "null" },
-        expertModel = o.optString("expertModel").takeIf { it.isNotBlank() && it != "null" },
-        reasoningModels = o.optJSONArray("reasoningModels")?.let { a -> (0 until a.length()).map { a.optString(it) }.toSet() }
-            .orEmpty(),
-        visionModels = o.optJSONArray("visionModels")?.let { a -> (0 until a.length()).map { a.optString(it) }.toSet() }
-            .orEmpty(),
-        thinkingSupported = o.optBoolean("thinkingSupported", false),
-        serverToolsSupported = o.optBoolean("serverToolsSupported", false),
-        thinkingStyle = runCatching { ThinkingStyle.valueOf(o.optString("thinkingStyle", "NONE")) }
-            .getOrDefault(ThinkingStyle.NONE),
-        lastFetchedAt = o.optLong("lastFetchedAt", 0L),
-    )
-
-    private companion object {
-        const val KEY = "providers"
-        const val KEY_ACTIVE = "active_id"
+    fun decode(o: JSONObject, mcloudToken: (String) -> String): ApiProvider {
+        val id = o.optString("id")
+        val protocol = runCatching {
+            ProviderProtocol.valueOf(o.optString("protocol", ProviderProtocol.OPENAI.name))
+        }.getOrDefault(ProviderProtocol.OPENAI)
+        return ApiProvider(
+            id = id,
+            name = o.optString("name"),
+            baseUrl = o.optString("baseUrl"),
+            apiKey = if (protocol == ProviderProtocol.MCLOUD) mcloudToken(id) else o.optString("apiKey"),
+            models = o.optJSONArray("models")?.let { a ->
+                (0 until a.length()).mapNotNull { a.optString(it).takeIf(String::isNotBlank) }
+            }.orEmpty(),
+            fastModel = o.optString("fastModel").takeIf { it.isNotBlank() && it != "null" },
+            expertModel = o.optString("expertModel").takeIf { it.isNotBlank() && it != "null" },
+            reasoningModels = o.optJSONArray("reasoningModels")?.let { a ->
+                (0 until a.length()).map { a.optString(it) }.toSet()
+            }.orEmpty(),
+            visionModels = o.optJSONArray("visionModels")?.let { a ->
+                (0 until a.length()).map { a.optString(it) }.toSet()
+            }.orEmpty(),
+            thinkingSupported = o.optBoolean("thinkingSupported", false),
+            serverToolsSupported = o.optBoolean("serverToolsSupported", false),
+            thinkingStyle = runCatching { ThinkingStyle.valueOf(o.optString("thinkingStyle", "NONE")) }
+                .getOrDefault(ThinkingStyle.NONE),
+            protocol = protocol,
+            deviceId = o.optString("deviceId"),
+            lastFetchedAt = o.optLong("lastFetchedAt", 0L),
+        )
     }
 }

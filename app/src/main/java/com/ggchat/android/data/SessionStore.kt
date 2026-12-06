@@ -146,6 +146,9 @@ data class StoredSession(
     var pinned: Boolean = false,
     /** M526：该会话绑定的人设预设；null = 跟随全局当前预设。 */
     var presetId: String? = null,
+    /** MCloud 服务端会话；只在 providerId 与当前 MCloud Provider 一致时复用。 */
+    var mcloudSessionId: String? = null,
+    var mcloudProviderId: String? = null,
     /** M531：早期对话的压缩摘要（见 StoredCompaction）；null = 没压缩过。 */
     var compaction: StoredCompaction? = null,
     val messages: MutableList<StoredMessage> = mutableListOf(),
@@ -203,6 +206,9 @@ class SessionStore(private val context: Context) {
             list[index] = session.copy(
                 messages = (session.messages + messages).toMutableList(),
                 updatedAt = System.currentTimeMillis(),
+                // 通话由独立 DeepSeek 链路产生，旧 MCloud 服务端上下文已经缺回合。
+                mcloudSessionId = null,
+                mcloudProviderId = null,
             )
         } else {
             list += StoredSession(

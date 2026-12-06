@@ -16,6 +16,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,6 +40,7 @@ fun DsTextField(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
 ) {
     val colors = LocalDsColors.current
     Surface(
@@ -54,6 +56,7 @@ fun DsTextField(
             textStyle = DsComponentType.authPlaceholder.copy(color = colors.textPrimary),
             cursorBrush = SolidColor(colors.brand),
             keyboardOptions = keyboardOptions,
+            visualTransformation = visualTransformation,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
             decorationBox = { inner ->
                 Box {

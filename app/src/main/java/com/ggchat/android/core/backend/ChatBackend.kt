@@ -46,10 +46,13 @@ data class ChatRequest(
      * `title: { enabled: true }`，标题随 `message_delta.delta.title` 下发。
      */
     val wantTitle: Boolean = false,
+    /** MCloud 服务端会话 ID；空值或空字符串表示由服务端创建新会话。 */
+    val backendSessionId: String? = null,
 )
 
 sealed interface StreamChunk {
     data class Reasoning(val text: String) : StreamChunk
+    data class Session(val id: String) : StreamChunk
     data class Content(val text: String) : StreamChunk
     data class ToolEvent(val json: String) : StreamChunk
     data class Annotations(val json: String) : StreamChunk
@@ -102,4 +105,7 @@ sealed interface StreamChunk {
 
 interface ChatBackend {
     fun chat(request: ChatRequest): Flow<StreamChunk>
+
+    /** 停止当前生成；不支持主动停止的后端无需实现。 */
+    fun stop() = Unit
 }

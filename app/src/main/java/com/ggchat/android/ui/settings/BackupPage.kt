@@ -125,7 +125,7 @@ fun BackupPage(onBack: () -> Unit, onToast: (String) -> Unit) {
             CheckRow("预设（人设 / 采样参数）", presets) { presets = it }
             CheckRow("应用设置", settings) { settings = it }
             CheckRow("MCP 配置", mcp) { mcp = it }
-            CheckRow("API 供应商与密钥 / 平台登录（敏感）", providers) { providers = it }
+            CheckRow("API 供应商与密钥 / 平台登录（敏感；不含 MCloud Token）", providers) { providers = it }
             CheckRow("附件文件（体积大）", attachments) { attachments = it }
         }
 

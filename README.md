@@ -6,10 +6,10 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7f52ff)](https://github.com/ikunboy982688/ggchat)
 [![Build](https://img.shields.io/badge/build-Gradle%208.9-02303a)](https://github.com/ikunboy982688/ggchat)
 
-**全网还原度最高的开源 DeepSeek 安卓客户端**（非官方）。
+**开源 DeepSeek 安卓客户端**（非官方），也支持 MCloud 快速对话。
 
-Kotlin + Jetpack Compose 实现；对话走 DeepSeek 公开的 API，**需要你自己的 API Key**。
-所有数据（会话、附件、设置）只保存在本机，不上传任何服务器。
+Kotlin + Jetpack Compose 实现；默认对话走 DeepSeek 公开 API，可在设置中切换 MCloud WebSocket。
+会话、附件和设置保存在本机；对话内容发送到你选择的服务。
 
 > **本项目与 DeepSeek 官方没有任何隶属关系**，不是官方产品。
 > 如果你想要最稳定、功能最全的体验，请使用官方 App。
@@ -20,8 +20,7 @@ Kotlin + Jetpack Compose 实现；对话走 DeepSeek 公开的 API，**需要你
 - 需要 Android 7.0+（minSdk 24），约 4 MB
 ## 亮点
 
-- **界面高度还原**：布局、间距、圆角、动效曲线与官方 App 几乎一致，切换页面/展开思考/胶囊选中时的过渡都做了同样的处理，日常使用几乎分辨不出差别。
-- **走官方 API**：默认接 `api.deepseek.com`，用你自己的 Key 直连，模型能力、联网搜索、文件解析、语音合成全部来自官方服务 —— 所以**体验和原版基本相同**，不是本地模拟。
+- **两种聊天通道**：默认接 `api.deepseek.com`，用你自己的 Key 直连；也可配置 MCloud 快速对话，使用 WebSocket 流式返回。
 - **两种模式对应官方的两档模型**：
 
 | 模式 | 模型 | 说明 |
@@ -47,7 +46,7 @@ Kotlin + Jetpack Compose 实现；对话走 DeepSeek 公开的 API，**需要你
 - **通话**：语音对话页面（VAD 端点检测）
 - **本地能力**：会话搜索、导出 / 导入（`.ggbak`）、MCP 工具、公式与 Mermaid 渲染
 - **个性化**：深浅色、字号、聊天背景（导入图片、模糊 / 遮罩）
-- **隐私**：无账号体系、无统计上报、无广告
+- **隐私**：无自建账号体系、无统计上报、无广告
 ## 截图
 
 | 首页 | 对话（文档提问 + 深度思考） |
@@ -95,7 +94,19 @@ DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
 3. App 内「设置 → 账号管理」填入 Key，点「测试」确认可用；
 4. 回到对话页开始使用。
 
-会话、附件与设置都只存在本机；导出的 `.ggbak` 备份包含会话与偏好设置。
+### MCloud 快速对话
+
+1. 在「设置 → 高级功能」开启高级功能；
+2. 进入「设置 → 第三方接口 → 添加 MCloud 快速对话」；
+3. 填写自己的 Mobile Token 和 Device ID；Device ID 会自动生成，模型默认为 `moma_kimi_k3_1_pro`；
+4. 保存并启用后，新建对话即可使用。
+
+支持流式正文、服务端会话续聊、停止生成、深度思考和智能搜索。当前不支持 MCloud 附件、MCP 和继续生成。
+Mobile Token 使用 Android Keystore 加密保存，**不包含在 `.ggbak` 备份中**，还原备份后需要重新填写。
+
+> MCloud 快速对话使用非公开 WebSocket 接口，服务方调整协议后可能需要更新客户端。
+ 
+ 会话、附件与设置都只存在本机；导出的 `.ggbak` 备份包含会话与偏好设置。
 
 ## 版本与更新
 
@@ -107,10 +118,8 @@ DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
 ## 目录结构
 
 ```
-app/src/main/java/com/ggchat/android/
-├── core/            协议层（Anthropic 兼容后端、SSE 解析、模型与工具定义）
-├── data/            本地存储（会话、设置、备份、聊天背景、更新检查）
-├── audio/           录音、频谱、音频后处理
+├── core/            协议层（Anthropic/OpenAI、MCloud WebSocket、模型与工具定义）
+├── data/            本地存储（会话、设置、加密 token、备份、聊天背景、更新检查）
 └── ui/              Compose 界面（chat / call / settings / theme / components）
 ```
 

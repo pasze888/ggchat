@@ -11,9 +11,11 @@ import com.ggchat.android.audio.SpeechClient
 import com.ggchat.android.audio.TtsStreamPlayer
 import com.ggchat.android.audio.VoiceSpectrumAnalyzer
 import com.ggchat.android.audio.WavRecorder
+import com.ggchat.android.core.backend.ChatBackend
 import com.ggchat.android.core.backend.ChatRequest
 import com.ggchat.android.core.backend.ChatTurn
 import com.ggchat.android.core.backend.StreamChunk
+import com.ggchat.android.core.backend.mcloud.MCloudChatBackend
 import com.ggchat.android.core.backend.openai.OpenAiCompatBackend
 import com.ggchat.android.core.backend.openai.StreamPatchBuilder
 import com.ggchat.android.core.model.ChatMessage
@@ -23,6 +25,8 @@ import com.ggchat.android.core.model.Role
 import com.ggchat.android.core.model.ThinkFragment
 import com.ggchat.android.core.protocol.ChatStreamReducer
 import com.ggchat.android.core.protocol.SseEvent
+import com.ggchat.android.data.ApiProvider
+import com.ggchat.android.data.ProviderProtocol
 import com.ggchat.android.data.SessionStore
 import com.ggchat.android.data.SettingsStore
 import com.ggchat.android.data.StoredMessage
@@ -63,6 +67,7 @@ data class ChatUiState(
     val mode: ChatMode = ChatMode.FAST,
     val thinking: Boolean = false,
     val search: Boolean = false,
+    val mcloudActive: Boolean = false,
     val sending: Boolean = false,
     val recording: Boolean = false,
     val transcribing: Boolean = false,
@@ -185,6 +190,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val history = mutableListOf<ChatTurn>()
     private var nextLocalId = -1L
     private var stopRequested = false
+    private var activeBackend: ChatBackend? = null
 
     private class StopStreamException : RuntimeException("stopped by user")
 
@@ -363,8 +369,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             versions = versions,
             versionIndex = versions.lastIndex,
         )
-        // 历史里对应的那条回答同步成新文本，后续追问基于编辑后的内容
-        if (index == current.messages.lastIndex && history.isNotEmpty() && history.last().role == "assistant") {
+        // 本地回答被修改后，MCloud 服务端旧上下文不再代表这份历史。
+        invalidateMCloudSession()
+        if (state.mcloudActive) {
+            // 重建完整历史，而不是只同步末条：MCloud 下次会从这份历史创建新远端会话。
+            restore(current)
+        } else if (index == current.messages.lastIndex && history.isNotEmpty() && history.last().role == "assistant") {
             history[history.lastIndex] = ChatTurn("assistant", text)
         }
         current.updatedAt = System.currentTimeMillis()
@@ -416,8 +426,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun setSearch(enabled: Boolean) {
         if (state.search == enabled) return
         // M646：专家模式（deepseek-v4-pro）服务端不支持 deepseek_web_search。
-        // 开关照常工作（状态/落盘都记），只是给一句提示，避免"打开了却没搜"的误解。
-        if (enabled && state.mode == ChatMode.EXPERT) {
+        // MCloud 使用自己的 extra.enableForceNetworkSearch，不显示这条 DeepSeek 提示。
+        if (enabled && state.mode == ChatMode.EXPERT && !state.mcloudActive) {
             com.ggchat.android.ui.components.DsToast.show("专家模式（deepseek-v4-pro）不支持联网搜索，切到快速模式才会真正联网")
         }
         state = state.copy(search = enabled)
@@ -570,7 +580,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addAttachment(a: com.ggchat.android.core.model.Attachment) {
         if (a.name.isEmpty()) return
-        // M437：同一张图反复点会重复加入（用户反馈的 bug）——按 uri 去重；同一文件按名字+大小去重
+        if (providers.active()?.protocol == ProviderProtocol.MCLOUD) {
+            state = state.copy(error = "MCloud 快速对话暂不支持附件，请使用纯文本提问")
+            return
+        }
         val duplicate = state.attachments.any { existing ->
             existing.uri == a.uri || (existing.name == a.name && existing.size == a.size)
         }
@@ -603,12 +616,32 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         // M430：允许「只有附件、没有文字」发送（官方也是这样）
         if (state.sending || (text.isEmpty() && attachments.isEmpty())) return
 
-        // M660：**没有 API Key 时先给可执行的提示**（release 包已不再内置 Key，见 M651）。
-        // 否则请求会带着空 Authorization 出去，用户只看到一句 401，不知道要填 Key。
-        if (com.ggchat.android.data.ApiKeyStore(getApplication()).effectiveKey().isBlank()) {
+        val provider = providers.active()
+        val mcloud = provider?.protocol == ProviderProtocol.MCLOUD
+        if (mcloud && attachments.isNotEmpty()) {
+            state = state.copy(error = "MCloud 快速对话暂不支持附件，请使用纯文本提问")
+            return
+        }
+        if (mcloud && provider?.deviceId.isNullOrBlank()) {
+            state = state.copy(error = "请在 MCloud 接口设置中填写或重新生成 Device ID")
+            return
+        }
+        val missingCredential = provider?.apiKey?.isBlank() ?: apiKeys.effectiveKey().isBlank()
+        if (missingCredential) {
             state = state.copy(
-                error = "还没有配置 API Key —— 打开「设置 → 账号管理」填入 sk- 开头的密钥即可开始对话",
+                error = when {
+                    mcloud -> "还没有配置 MCloud Mobile Token —— 打开「设置 → 第三方接口」完成配置"
+                    provider != null -> "当前接口还没有配置 API Key —— 打开「设置 → 第三方接口」完成配置"
+                    else -> "还没有配置 API Key —— 打开「设置 → 账号管理」填入 sk- 开头的密钥即可开始对话"
+                },
             )
+            return
+        }
+        val mcpEnabled = mcloud && settings.mcpInChat && runCatching {
+            mcpStore.load().any { it.enabled }
+        }.getOrDefault(false)
+        if (mcpEnabled) {
+            state = state.copy(error = "MCloud 快速对话暂不支持 MCP，请关闭「在对话中使用 MCP 工具」")
             return
         }
 
@@ -620,6 +653,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (editing != null) {
             if (editing in current.messages.indices) {
                 while (current.messages.size > editing) current.messages.removeAt(current.messages.lastIndex)
+                invalidateMCloudSession()
                 restore(current)
             }
             state = state.copy(editingIndex = null, editDraft = "")
@@ -632,7 +666,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (current.title == "新对话" || current.title.isBlank()) {
             current.title = (text.ifBlank { attachments.firstOrNull()?.name.orEmpty() }).take(18)
         }
-        state = state.copy(input = "", attachments = emptyList(), messages = buildMessages(), error = null)
+        if (!mcloud || current.mcloudProviderId != provider?.id) invalidateMCloudSession()
+        state = state.copy(
+            input = "",
+            attachments = emptyList(),
+            messages = buildMessages(),
+            error = null,
+            mcloudActive = mcloud,
+        )
         persist()
         // M432：附件在发送协程里上传（Files API），拿到 file-api-... 再发请求
         // M607：开启「在对话中使用 MCP 工具」且存在已启用服务器时，这一轮交给 MCP 工具循环（非流式）
@@ -897,6 +938,31 @@ private fun readLinkBlocksJson(links: List<com.ggchat.android.data.StoredReadLin
     /** M427：正在「重新生成」时，被替换的那条回答（收尾时把新内容作为新版本追加回去）。 */
     private var regenerateTarget: StoredMessage? = null
 
+    private fun backendFor(provider: ApiProvider?): ChatBackend = when {
+        provider?.protocol == ProviderProtocol.MCLOUD -> MCloudChatBackend(
+            baseUrl = provider.baseUrl.ifBlank { MCloudChatBackend.DEFAULT_ENDPOINT },
+            apiKey = provider.apiKey,
+            deviceId = provider.deviceId,
+        )
+        provider != null -> OpenAiCompatBackend(
+            provider.baseUrl,
+            provider.apiKey,
+            supportsServerTools = provider.serverToolsSupported,
+            thinkingStyle = provider.thinkingStyle,
+        )
+        settings.officialTone -> com.ggchat.android.core.backend.official.AnthropicMessagesBackend(
+            BuildConfig.API_BASE_URL,
+            apiKeys.effectiveKey(),
+            currentPreset(),
+        )
+        else -> OpenAiCompatBackend(BuildConfig.API_BASE_URL, apiKeys.effectiveKey())
+    }
+
+    private fun invalidateMCloudSession() {
+        current.mcloudSessionId = null
+        current.mcloudProviderId = null
+    }
+
     /**
      * M505：这条回答能否「继续生成」。
      *
@@ -907,7 +973,7 @@ private fun readLinkBlocksJson(links: List<com.ggchat.android.data.StoredReadLin
      * - 必须是最后一条，且前面有对应的用户提问。
      */
     fun canContinue(): Boolean {
-        if (state.sending) return false
+        if (state.sending || state.mcloudActive) return false
         val msg = current.messages.lastOrNull() ?: return false
         if (msg.role != "assistant") return false
         if (msg.status != "INCOMPLETE") return false
@@ -943,20 +1009,7 @@ private fun readLinkBlocksJson(links: List<com.ggchat.android.data.StoredReadLin
             // 与发送一致：第三方接口按该 Provider 的 快速/专家 映射；没配则用当前模式
             val model = provider?.let { if (state.mode == ChatMode.EXPERT) it.expert else it.fast }
                 ?: state.mode.model
-            val backend = when {
-                provider != null -> OpenAiCompatBackend(
-                    provider.baseUrl,
-                    provider.apiKey,
-                    supportsServerTools = provider.serverToolsSupported,
-                    thinkingStyle = provider.thinkingStyle,
-                )
-                settings.officialTone -> com.ggchat.android.core.backend.official.AnthropicMessagesBackend(
-                    BuildConfig.API_BASE_URL,
-                    apiKeys.effectiveKey(),
-                    currentPreset(),
-                )
-                else -> OpenAiCompatBackend(BuildConfig.API_BASE_URL, apiKeys.effectiveKey())
-            }
+            val backend = backendFor(provider)
 
             val builder = StreamPatchBuilder(false, 0)
             val reducer = ChatStreamReducer()
@@ -1054,6 +1107,9 @@ private fun readLinkBlocksJson(links: List<com.ggchat.android.data.StoredReadLin
             current.messages.removeAt(current.messages.lastIndex)
         }
         if (history.isNotEmpty() && history.last().role == "assistant") history.removeAt(history.lastIndex)
+        // stream() 会重新追加本轮 user；先移除旧引用，避免重建 MCloud 会话时重复提问。
+        if (history.isNotEmpty() && history.last().role == "user") history.removeAt(history.lastIndex)
+        invalidateMCloudSession()
 
         state = state.copy(messages = buildMessages(), error = null)
         persist()
@@ -1074,11 +1130,11 @@ private fun readLinkBlocksJson(links: List<com.ggchat.android.data.StoredReadLin
             status = version.status,
             searches = version.searches,
             openedLinks = version.openedLinks,
-            citations = version.citations,
             versionIndex = index,
         )
+        invalidateMCloudSession()
+        if (state.mcloudActive) restore(current) else state = state.copy(messages = buildMessages())
         persist()
-        state = state.copy(messages = buildMessages())
     }
 
     /**
@@ -1128,9 +1184,12 @@ private fun readLinkBlocksJson(links: List<com.ggchat.android.data.StoredReadLin
 
     fun copyTextOf(message: ChatMessage): String = message.answerText
 
-    /** 用户点「停止生成」：中断 SSE 流，保留已生成内容。 */
+    /** 用户点「停止生成」：保留已生成内容；MCloud 同时立即发送 chat.stop。 */
     fun stopGeneration() {
-        if (state.sending) stopRequested = true
+        if (state.sending) {
+            stopRequested = true
+            activeBackend?.stop()
+        }
     }
 
     // ---------- M680：通知栏实时对话进度 ----------
@@ -1258,30 +1317,12 @@ private fun readLinkBlocksJson(links: List<com.ggchat.android.data.StoredReadLin
             val provider = providers.active()
             val mapped = provider?.let { p -> if (mode == ChatMode.EXPERT) p.expert else p.fast }
             val model = when {
-                fileIds.isNotEmpty() || imageDataUrls.isNotEmpty() ->
-                    provider?.fast ?: ChatMode.FAST.model
+                provider?.protocol == ProviderProtocol.MCLOUD -> mapped ?: MCloudChatBackend.DEFAULT_MODEL
+                fileIds.isNotEmpty() || imageDataUrls.isNotEmpty() -> provider?.fast ?: ChatMode.FAST.model
                 mapped != null -> mapped
                 else -> mode.model
             }
-            val backend = if (provider != null) {
-                // M474：第三方接口默认不吃 DeepSeek 的 thinking / server tools，避免 400
-                OpenAiCompatBackend(
-                    provider.baseUrl,
-                    provider.apiKey,
-                    supportsServerTools = provider.serverToolsSupported,
-                    thinkingStyle = provider.thinkingStyle,
-                )
-            } else if (settings.officialTone) {
-                // M490：官方风格（API 近似）—— 官方 Web 客户端的 system + latest_reminder + anthropic/messages
-                // M492：system/reminder 由用户可调的「预设」驱动
-                com.ggchat.android.core.backend.official.AnthropicMessagesBackend(
-                    BuildConfig.API_BASE_URL,
-                    apiKeys.effectiveKey(),
-                    currentPreset(),
-                )
-            } else {
-                OpenAiCompatBackend(BuildConfig.API_BASE_URL, apiKeys.effectiveKey())
-            }
+            val backend = backendFor(provider)
             val presetNow = currentPreset()
             // M531：早期对话若已压缩，请求里跳过被覆盖的轮次，并把摘要放进 system
             val compaction = current.compaction?.takeIf {
@@ -1322,15 +1363,20 @@ private fun readLinkBlocksJson(links: List<com.ggchat.android.data.StoredReadLin
             val readLinkUses = linkedMapOf<String, String>()
             val readLinkResults = linkedMapOf<String, String>()
 
+            activeBackend = backend
+            if (stopRequested) backend.stop()
             try {
-            // M496：官方只在「会话还没有标题」的**首轮**请求自动标题，标题随 message_delta 下发
+            // M496：官方只在「会话还没有标题」的**首轮**请求自动标题（标题随 message_delta 下发）
             val wantTitle = current.messages.count { it.role == "user" } <= 1
             backend.chat(
                 ChatRequest(
                     model = model,
-                    // M519：第三方接口原先完全不发 system → 预设等于没生效，这里统一注入
-                    // M531：官方通道也显式传 system（= 预设 + 摘要），provider 通道同理
-                    system = presetNow.effectiveSystem() + (summarySuffix ?: ""),
+                    // MCloud 没有 system 字段；新建远端会话时只需携带压缩摘要，不注入 DeepSeek 身份预设。
+                    system = if (provider?.protocol == ProviderProtocol.MCLOUD) {
+                        summarySuffix
+                    } else {
+                        presetNow.effectiveSystem() + (summarySuffix ?: "")
+                    },
                     // M525：采样参数来自预设（null 不发，保持官方默认）
                     temperature = presetNow.temperature,
                     topP = presetNow.topP,
@@ -1339,10 +1385,14 @@ private fun readLinkBlocksJson(links: List<com.ggchat.android.data.StoredReadLin
                     messages = turns,
                     search = search,
                     wantTitle = wantTitle,
+                    backendSessionId = current.mcloudSessionId.takeIf {
+                        provider?.protocol == ProviderProtocol.MCLOUD && current.mcloudProviderId == provider?.id
+                    },
                 ),
             )
                 .collect { chunk ->
-                    if (stopRequested) throw StopStreamException()
+                    // started 的 sessionId 即使用户刚点了停止也要保存，下一次才能续聊。
+                    if (stopRequested && chunk !is StreamChunk.Session) throw StopStreamException()
                     when (chunk) {
                         is StreamChunk.Reasoning -> {
                             builder.reasoning(chunk.text).forEach { reducer.consume(SseEvent(null, it.toString())) }
@@ -1384,6 +1434,13 @@ private fun readLinkBlocksJson(links: List<com.ggchat.android.data.StoredReadLin
                                 persist()
                             }
                         }
+                        is StreamChunk.Session -> {
+                            if (provider?.protocol == ProviderProtocol.MCLOUD && chunk.id.isNotBlank()) {
+                                current.mcloudSessionId = chunk.id
+                                current.mcloudProviderId = provider.id
+                                persist()
+                            }
+                        }
                         is StreamChunk.Usage -> {
                             usage = chunk
                             if (com.ggchat.android.BuildConfig.DEBUG) {
@@ -1405,13 +1462,23 @@ private fun readLinkBlocksJson(links: List<com.ggchat.android.data.StoredReadLin
                                 if (id.isNotEmpty()) readLinkResults[id] = raw
                             }
                         }
-                        is StreamChunk.Failure -> failure = chunk.message
+                        is StreamChunk.Failure -> {
+                            failure = chunk.message
+                            if (provider?.protocol == ProviderProtocol.MCLOUD && chunk.message.contains("会话不存在")) {
+                                invalidateMCloudSession()
+                                persist()
+                            }
+                        }
                     }
                 }
             } catch (_: StopStreamException) {
-                // 用户主动停止：保留已生成内容，下面照常收尾；状态记 INCOMPLETE（官方同款，可继续生成）
+                // 用户主动停止：保留已生成内容，下面照常收尾；状态记 INCOMPLETE
                 stoppedByUser = true
+            } finally {
+                if (activeBackend === backend) activeBackend = null
             }
+            // MCloud stop 会先关闭 Flow，不一定经过 StopStreamException。
+            if (stopRequested) stoppedByUser = true
 
             val finalMessage = reducer.message()?.withThinkingElapsed(thinkingSecs)
                 ?.let { if (citations.isEmpty()) it else it.copy(citations = citations) }
@@ -1689,6 +1756,7 @@ private fun readLinkBlocksJson(links: List<com.ggchat.android.data.StoredReadLin
             mode = ChatMode.fromName(session.mode),
             thinking = session.thinking,
             search = session.search,
+            mcloudActive = providers.active()?.protocol == ProviderProtocol.MCLOUD,
             currentSessionId = session.id,
             currentTitle = session.title,
             input = "",
@@ -1862,6 +1930,13 @@ private fun readLinkBlocksJson(links: List<com.ggchat.android.data.StoredReadLin
      * 压到「最后一条 user 之前」（保留最近一问一答）；手动失败不丢历史，只提示。
      */
     private fun maybeCompactHistory(force: Boolean = false) {
+        if (state.mcloudActive) {
+            if (force) {
+                state = state.copy(compactionNote = "MCloud 由服务端管理会话上下文，无需本地压缩")
+                com.ggchat.android.ui.components.DsToast.show("MCloud 会话无需本地压缩")
+            }
+            return
+        }
         if (compacting || state.sending) return
         // M532：设置里关掉自动压缩就不动（手动不受这个开关限制）
         if (!force && !settings.autoCompact) return
@@ -2036,20 +2111,7 @@ private fun readLinkBlocksJson(links: List<com.ggchat.android.data.StoredReadLin
         val provider = providers.active()
         val model = provider?.let { if (state.mode == ChatMode.EXPERT) it.expert else it.fast }
             ?: state.mode.model
-        val backend = when {
-            provider != null -> com.ggchat.android.core.backend.openai.OpenAiCompatBackend(
-                provider.baseUrl,
-                provider.apiKey,
-                supportsServerTools = false,
-                thinkingStyle = provider.thinkingStyle,
-            )
-            settings.officialTone -> com.ggchat.android.core.backend.official.AnthropicMessagesBackend(
-                BuildConfig.API_BASE_URL,
-                apiKeys.effectiveKey(),
-                currentPreset(),
-            )
-            else -> com.ggchat.android.core.backend.openai.OpenAiCompatBackend(BuildConfig.API_BASE_URL, apiKeys.effectiveKey())
-        }
+        val backend = backendFor(provider)
         val request = ChatRequest(
             model = model,
             system = compactionSystem,

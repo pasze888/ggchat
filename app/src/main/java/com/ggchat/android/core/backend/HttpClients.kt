@@ -25,7 +25,8 @@ object HttpClients {
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(120, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
-            .callTimeout(0, TimeUnit.SECONDS) // 不设总超时：SSE 流式可能长时间无数据但有 keepalive
+            .callTimeout(0, TimeUnit.SECONDS) // 不设总超时：SSE / WebSocket 可能长期有数据
+            .pingInterval(20, TimeUnit.SECONDS) // WebSocket 保活与断线检测；不影响普通 HTTP 请求
             .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
             .retryOnConnectionFailure(true)
             .build()
