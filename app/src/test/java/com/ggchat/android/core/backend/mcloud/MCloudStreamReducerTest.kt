@@ -1,11 +1,16 @@
 package com.ggchat.android.core.backend.mcloud
 
 import com.ggchat.android.core.backend.StreamChunk
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -99,6 +104,56 @@ class MCloudStreamReducerTest {
         assertNull(reducer.stop())
         assertTrue(reducer.accept(started()).isEmpty())
         assertTrue(reducer.accept(assistant("update", contentBlock(delta = "晚到"))).isEmpty())
+    }
+
+    @Test
+    fun `web search final emits clickable citation urls`() {
+        val frame = buildJsonObject {
+            put("type", "res")
+            put("event", "agent")
+            putJsonObject("payload") {
+                put("stream", "tool")
+                put("phase", "final")
+                putJsonArray("blocks") {
+                    addJsonObject {
+                        put("blockType", "tool")
+                        put("toolCode", "web_search")
+                        putJsonObject("reference") {
+                            putJsonObject("productList") {
+                                putJsonArray("networkSearchInfoList") {
+                                    addJsonObject {
+                                        put("title", "第一个结果")
+                                        put("url", "https://example.com/one")
+                                    }
+                                    addJsonObject {
+                                        put("title", "第二个结果")
+                                        put("url", "https://example.com/two")
+                                    }
+                                    addJsonObject {
+                                        put("title", "无链接结果")
+                                        put("url", "")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }.toString()
+
+        val annotations = MCloudStreamReducer().accept(frame)
+            .filterIsInstance<StreamChunk.Annotations>()
+        val citations = annotations.flatMap { event ->
+            Json.parseToJsonElement(event.json).jsonArray.map { element ->
+                element.jsonObject.getValue("url_citation").jsonObject
+            }
+        }
+
+        assertEquals(
+            listOf("https://example.com/one", "https://example.com/two"),
+            citations.map { it.getValue("url").jsonPrimitive.content },
+        )
+        assertEquals("第一个结果", citations[0].getValue("title").jsonPrimitive.content)
     }
 
     private fun started(): String = buildJsonObject {

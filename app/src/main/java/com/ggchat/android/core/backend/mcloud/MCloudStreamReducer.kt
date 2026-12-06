@@ -5,8 +5,12 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 /**
  * 把服务端帧归约为正文补丁。WebSocket 回调与 stop() 的串行化由后端负责，
@@ -15,6 +19,7 @@ import kotlinx.serialization.json.jsonObject
 internal class MCloudStreamReducer {
     private val json = Json
     private val emittedContent = StringBuilder()
+    private val searchCitations = linkedMapOf<String, String?>()
 
     var roundId: String? = null
         private set
@@ -61,6 +66,7 @@ internal class MCloudStreamReducer {
                 finished = true
                 return listOf(StreamChunk.Done())
             }
+            "tool" -> return searchAnnotations(payload)
             "assistant" -> Unit
             else -> return emptyList()
         }
@@ -93,6 +99,38 @@ internal class MCloudStreamReducer {
             }
             else -> emptyList()
         }
+    }
+
+    /** MCloud 的搜索结果没有正文 span；保留 URL/标题，让现有来源列表和引用角标负责打开链接。 */
+    private fun searchAnnotations(payload: JsonObject): List<StreamChunk> {
+        if (payload.string("phase") != "final") return emptyList()
+        var changed = false
+        val blocks = (payload["blocks"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+        for (block in blocks) {
+            if (block.string("blockType") != "tool" || block.string("toolCode") != "web_search") continue
+            val reference = block["reference"] as? JsonObject ?: continue
+            val products = reference["productList"] as? JsonObject ?: continue
+            val results = products["networkSearchInfoList"] as? JsonArray ?: continue
+            for (element in results) {
+                val result = element as? JsonObject ?: continue
+                val url = result.string("url")?.takeIf { it.isNotBlank() } ?: continue
+                val title = result.string("title")?.takeIf { it.isNotBlank() }
+                if (searchCitations[url] != title || url !in searchCitations) changed = true
+                searchCitations[url] = title
+            }
+        }
+        if (!changed) return emptyList()
+        val annotations = buildJsonArray {
+            searchCitations.forEach { (url, title) ->
+                addJsonObject {
+                    putJsonObject("url_citation") {
+                        put("url", url)
+                        title?.let { put("title", it) }
+                    }
+                }
+            }
+        }
+        return listOf(StreamChunk.Annotations(annotations.toString()))
     }
 
     private fun contentBlocks(payload: JsonObject): List<JsonObject> =
