@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ggchat.android.BuildConfig
+import com.ggchat.android.audio.MCloudSpeechClient
 import com.ggchat.android.audio.SpeechClient
 import com.ggchat.android.audio.TtsStreamPlayer
 import com.ggchat.android.audio.VoiceSpectrumAnalyzer
@@ -138,6 +139,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         { com.ggchat.android.data.ApiKeyStore(getApplication()).effectiveKey() },
         application.cacheDir,
     )
+    private val mcloudSpeech = MCloudSpeechClient()
+    private var mcloudSpeechSession: MCloudSpeechClient.Session? = null
     // M653：语音走用户自己填的 Key（release 包里 BuildConfig.API_KEY 为空）
     private val ttsPlayer = TtsStreamPlayer(
         BuildConfig.API_BASE_URL,
@@ -450,11 +453,35 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startRecording(): Boolean {
-        // M320：识别中（transcribing）再按麦克风官方是忽略的（ra2.z 收到 Pressed 时
-        // 只有 state 是 ba2 才 S(false)，aa2 直接返回），这里同样不打断。
+        // M320：识别中（transcribing）再按麦克风官方是忽略的，不打断当前识别。
         if (state.sending || state.recording || state.transcribing) return state.recording
-        val ok = recorder.start()
+        val mcloudProvider = providers.active()?.takeIf { it.protocol == ProviderProtocol.MCLOUD }
+        if (mcloudProvider != null && mcloudProvider.deviceId.isBlank()) {
+            state = state.copy(error = "请在 MCloud 接口设置中填写或重新生成 Device ID")
+            return false
+        }
+        if (mcloudProvider != null && mcloudProvider.apiKey.isBlank()) {
+            state = state.copy(error = "还没有配置 MCloud Mobile Token —— 打开「设置 → 第三方接口」完成配置")
+            return false
+        }
+        val session = if (mcloudProvider != null) {
+            runCatching { mcloudSpeech.start(mcloudProvider.apiKey, mcloudProvider.deviceId) }.getOrElse {
+                state = state.copy(error = "语音服务连接失败，请稍后重试")
+                return false
+            }
+        } else {
+            null
+        }
+        mcloudSpeechSession = session
+        val pcmCallback: ((ByteArray, Int) -> Unit)? = session?.let { active ->
+            { data, length -> active.send(data, length) }
+        }
+        val ok = recorder.start(pcmCallback)
         state = state.copy(recording = ok, error = if (ok) null else "无法启动录音")
+        if (!ok) {
+            session?.cancel()
+            mcloudSpeechSession = null
+        }
         if (ok) {
             viewModelScope.launch {
                 while (state.recording) {
@@ -481,21 +508,28 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun cancelRecording() {
         if (!state.recording) return
         recorder.stop()
+        mcloudSpeechSession?.cancel()
+        mcloudSpeechSession = null
         state = state.copy(recording = false)
     }
 
     fun stopRecordingAndTranscribe() {
         if (!state.recording) return
+        val mcloudSession = mcloudSpeechSession
         val file = recorder.stop()
         state = state.copy(recording = false)
         if (file == null || file.length() < 3200) {
             // 太短（比如按一下就松）：黑色 toast，和语音链路的其它提示保持一致
+            mcloudSession?.cancel()
+            mcloudSpeechSession = null
             com.ggchat.android.ui.components.DsToast.show("录音太短，请再说一次")
             return
         }
         state = state.copy(transcribing = true)
         transcribeJob = viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) { speech.transcribe(file) }
+            val result = withContext(Dispatchers.IO) {
+                mcloudSession?.finish() ?: speech.transcribe(file)
+            }
             result.onSuccess { text ->
                 // M308：官方「按住说话」松手后是**自动发送**（识别完直接出气泡），
                 // 不是把文字留在输入框等用户再点发送。
@@ -518,6 +552,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             transcribeJob = null
+            if (mcloudSpeechSession === mcloudSession) mcloudSpeechSession = null
         }
     }
 
@@ -526,10 +561,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         when {
             state.recording -> {
                 recorder.stop()
+                mcloudSpeechSession?.cancel()
+                mcloudSpeechSession = null
                 state = state.copy(recording = false)
                 com.ggchat.android.ui.components.DsToast.show("语音输入中断，请重试")
             }
             state.transcribing -> {
+                mcloudSpeechSession?.cancel()
+                mcloudSpeechSession = null
                 transcribeJob?.cancel()
                 transcribeJob = null
                 state = state.copy(transcribing = false)
@@ -561,6 +600,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        mcloudSpeechSession?.cancel()
+        mcloudSpeechSession = null
         ttsPlayer.stop()
         // M680：ViewModel 销毁时别把常驻通知留在通知栏里
         progressJob?.cancel()

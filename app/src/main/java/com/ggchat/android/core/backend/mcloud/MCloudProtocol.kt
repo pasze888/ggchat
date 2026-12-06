@@ -92,7 +92,7 @@ internal object MCloudProtocol {
         put("xYunTid", tid)
     }
 
-    private fun basicToken(mobileToken: String): String {
+    internal fun basicToken(mobileToken: String): String {
         val trimmed = mobileToken.trim()
         val credentials = if (trimmed.regionMatches(0, "Basic ", 0, 6, ignoreCase = true)) {
             trimmed.substring(6).trimStart()

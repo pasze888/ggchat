@@ -34,7 +34,7 @@ class WavRecorder(private val context: Context) {
     /** 是否因到达上限（120s，官方 ASR 的音频时长上限）而自动结束。 */
     @Volatile var timedOut: Boolean = false
 
-    fun start(): Boolean {
+    fun start(onPcm: ((ByteArray, Int) -> Unit)? = null): Boolean {
         val minBuffer = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -73,6 +73,8 @@ class WavRecorder(private val context: Context) {
                 val read = recorder.read(buffer, 0, buffer.size)
                 if (read > 0) {
                     stream.write(buffer, 0, read)
+                    // 回调只在当前调用内持有 buffer；MCloud 流式识别会立即封装成独立二进制帧。
+                    onPcm?.invoke(buffer, read)
                     // 官方 axb.a 的输入是音频能量；这里先给 RMS 归一化值
                     var sum = 0.0
                     var i = 0
